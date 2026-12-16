@@ -33,7 +33,9 @@ jobs:
         run: |
           mkdir -p evidence "$HOME/.m2/repository"
           image=maven:3.9.13-eclipse-temurin-8-noble@sha256:2f03e56f9b170eedbb03af53815f526845962673fda1515371a7550f30b007ea
-          docker run --rm --user "$(id -u):$(id -g)" --workdir /workspace \
+          source scripts/ci-docker.sh
+          image=$(pull_ci_image "$image")
+          docker run --rm --pull never --user "$(id -u):$(id -g)" --workdir /workspace \
             --mount "type=bind,source=$PWD,target=/workspace" \
             --mount "type=bind,source=$HOME/.m2/repository,target=/maven-cache" \
             --env HOME=/tmp --env MAVEN_CONFIG=/maven-cache "$image" bash -euc '
@@ -137,9 +139,10 @@ jobs:
               sudo sysctl -w vm.max_map_count=524288 || exit 1
             fi
             test "$(sysctl -n fs.file-max)" -ge 131072 || exit 1
+            source scripts/ci-docker.sh
             for image in sonarqube:26.11.0.134175-community postgres:16.16-bookworm \
                 sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0; do
-              docker pull "$image" || exit 1
+              pull_ci_image "$image" || exit 1
             done
             docker_root=$(docker info --format '{{.DockerRootDir}}') || exit 1
             sudo df -Pk "$docker_root" | awk 'NR == 2 {
@@ -171,7 +174,9 @@ jobs:
           SONAR_RESULTS_DIR: ${{ runner.temp }}/comparaison-sast/sonar-before
         run: |
           export SONAR_DOCKER_NETWORK="${COMPOSE_PROJECT_NAME}_default"
-          docker pull maven:3.9.13-eclipse-temurin-8-noble
+          export SONAR_COMPILER_IMAGE=maven:3.9.13-eclipse-temurin-8-noble@sha256:2f03e56f9b170eedbb03af53815f526845962673fda1515371a7550f30b007ea
+          source scripts/ci-docker.sh
+          SONAR_COMPILER_IMAGE=$(pull_ci_image "$SONAR_COMPILER_IMAGE")
           python3 -B sonarqube/api.py provision
           env -u SONAR_BUILD_DIR bash sonarqube/scan.sh
       - name: SonarQube · version corrigée livrée
@@ -491,7 +496,8 @@ jobs:
             target/vulnado-0.0.1-SNAPSHOT.jar evidence/build-revision.txt evidence/jar.sha256
           test "$(cat evidence/build-revision.txt)" = "$GITHUB_SHA"
           sha256sum -c evidence/jar.sha256
-          docker build --platform linux/amd64 --target ci --progress=plain -t "$VULNADO_IMAGE" .
+          source scripts/ci-docker.sh
+          build_ci_image . --target ci -t "$VULNADO_IMAGE"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$VULNADO_IMAGE")" = linux/amd64
           test "$(docker image inspect --format '{{.Config.User}}' "$VULNADO_IMAGE")" = 1000:1000
           test "$(docker image inspect --format '{{index .Config.Healthcheck.Test 1}}' "$VULNADO_IMAGE")" = wget
@@ -538,7 +544,8 @@ jobs:
           cp comparaison/w5/{Dockerfile,pom.xml,.dockerignore} "$TRIVY_CONTEXT/"
           git archive 097e2bd827c51deb56915d6022c8f7bd2f7eb6b2 -- src | tar -xf - -C "$TRIVY_CONTEXT"
           (cd "$TRIVY_CONTEXT" && sha256sum -c "$GITHUB_WORKSPACE/comparaison/w5/source.sha256")
-          docker build --platform linux/amd64 --progress=plain -t "$VULNADO_IMAGE" "$TRIVY_CONTEXT"
+          source scripts/ci-docker.sh
+          build_ci_image "$TRIVY_CONTEXT" -t "$VULNADO_IMAGE"
           IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$VULNADO_IMAGE")
           export IMAGE_ID
           bash scripts/trivy-ci.sh scan
@@ -642,9 +649,10 @@ jobs:
         timeout-minutes: 10
         run: |
           mkdir -p "$DAST_REPORTS"
-          docker build --progress=plain -t devsecops-final-client:ci client
-          docker build --progress=plain -t devsecops-final-internal-site:ci internal_site
-          docker pull postgres:16-bookworm
+          source scripts/ci-docker.sh
+          build_ci_image client -t devsecops-final-client:ci
+          build_ci_image internal_site -t devsecops-final-internal-site:ci
+          pull_ci_image postgres:16-bookworm
           docker pull "$ZAP_IMAGE"
           umask 077
           db_password=$(openssl rand -hex 32)

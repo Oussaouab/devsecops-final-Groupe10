@@ -71,7 +71,8 @@ print(f"Verified {len(checksums)} official rule files at {commit}")
 PY
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-    docker pull --platform linux/amd64 "$image"
+    source "$root/scripts/ci-docker.sh"
+    image=$(pull_ci_image "$image")
 fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
 printf '%s\n' "$image" > "$report/image.txt"

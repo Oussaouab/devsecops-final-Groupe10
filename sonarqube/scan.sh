@@ -7,7 +7,7 @@ project=${SONAR_PROJECT_KEY:-devsecops-final-vulnado}
 cd "$source_dir"
 export GIT_OPTIONAL_LOCKS=0
 state=${SONAR_STATE_DIR:-"$HOME/.local/state/devsecops-final-sonarqube"}
-compiler=maven:3.9.13-eclipse-temurin-8-noble
+compiler=${SONAR_COMPILER_IMAGE:-maven:3.9.13-eclipse-temurin-8-noble}
 scanner=sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0
 project_network=${SONAR_DOCKER_NETWORK:-devsecops-final-sonarqube_default}
 export SONAR_HOST_URL=${SONAR_HOST_URL:-http://sonarqube:9000}
@@ -76,7 +76,7 @@ if [[ -n ${SONAR_BUILD_DIR:-} ]]; then
     mounts=(--mount "type=bind,source=$build,target=/work/build,readonly"
         --mount "type=bind,source=$jdk,target=/work/jdk8,readonly")
 else
-    docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}'         "$compiler" >> "$results/images.txt"
+    docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$compiler" >> "$results/images.txt"
     build_goal=package
     if [[ -n ${SONAR_SOURCE_SHA:-} ]]; then
         build_goal=test-compile
