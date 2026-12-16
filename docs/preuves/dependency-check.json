@@ -1,0 +1,29 @@
+{
+  "source_commit": "f2c36f030f15e7483cfb2285f323a6b1ea365314",
+  "reports": {
+    "before": {
+      "unique_dependencies": 10,
+      "vulnerabilities": [
+        {
+          "dependency": "commons-lang3-3.11.jar",
+          "id": "CVE-2025-48924",
+          "severity": "MEDIUM"
+        },
+        {
+          "dependency": "commons-text-1.9.jar",
+          "id": "CVE-2022-42889",
+          "severity": "CRITICAL"
+        },
+        {
+          "dependency": "jsoup-1.15.2.jar",
+          "id": "CVE-2022-36033",
+          "severity": "MEDIUM"
+        }
+      ]
+    },
+    "after": {
+      "unique_dependencies": 10,
+      "vulnerabilities": []
+    }
+  }
+}
