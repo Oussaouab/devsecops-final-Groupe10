@@ -16,7 +16,7 @@ defaults:
 
 jobs:
   build:
-    name: Maven · Java 8 et tests
+    name: BUILD/TEST
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -91,28 +91,35 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  sonar:
-    name: SAST · SonarQube
+  sast:
+    name: SAST
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       COMPOSE_PROJECT_NAME: final-sonar-${{ github.run_id }}-${{ github.run_attempt }}
     outputs:
-      status: ${{ steps.gate.outputs.status }}
+      build: ${{ needs.build.result }}
+      sonar: ${{ steps.sonar-gate.outputs.status || (needs.build.result == 'success' && 'TECHNICAL_FAIL' || 'INCOMPLETE') }}
+      semgrep: ${{ steps.semgrep-gate.outputs.status || 'TECHNICAL_FAIL' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        id: checkout
         with:
           persist-credentials: false
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        if: ${{ needs.build.result == 'success' }}
         with:
           distribution: temurin
           java-version: '8'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build.result == 'success' }}
         with:
           name: maven-build
           path: ${{ runner.temp }}/compile
       - name: Préparer le build et l’instance éphémère
+        if: ${{ needs.build.result == 'success' }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p "$RUNNER_TEMP/compile/build" sonarqube/results/ci
@@ -140,7 +147,8 @@ jobs:
             }'
           } 2>&1 | tee sonarqube/results/ci/runner.log
       - name: Démarrer et analyser
-        id: scan
+        if: ${{ needs.build.result == 'success' }}
+        id: sonar-scan
         run: |
           {
             python3 -B sonarqube/api.py start &&
@@ -149,8 +157,8 @@ jobs:
           export SONAR_DOCKER_NETWORK="${COMPOSE_PROJECT_NAME}_default"
           bash sonarqube/scan.sh
       - name: Publier les rapports SonarQube
-        id: artifact
-        if: ${{ !cancelled() }}
+        id: sonar-artifact
+        if: ${{ !cancelled() && needs.build.result == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sonar-sast-${{ github.run_attempt }}
@@ -163,7 +171,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: Nettoyer l’instance de ce job
-        id: cleanup
+        id: sonar-cleanup
         if: ${{ always() && env.SONAR_STATE_DIR != '' }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -173,8 +181,8 @@ jobs:
             docker compose --env-file "$SONAR_STATE_DIR/compose.env" -f sonarqube/compose.yml down --volumes
           fi
       - name: Lire les conditions réellement évaluées
-        id: gate
-        if: ${{ !cancelled() && steps.scan.outcome == 'success' && steps.artifact.outcome == 'success' && steps.cleanup.outcome == 'success' }}
+        id: sonar-gate
+        if: ${{ !cancelled() && steps.sonar-scan.outcome == 'success' && steps.sonar-artifact.outcome == 'success' && steps.sonar-cleanup.outcome == 'success' }}
         run: |
           python3 -B - <<'PY'
           import json
@@ -200,23 +208,13 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print(f"status={status}", file=out)
           PY
-
-  semgrep:
-    name: SAST · Semgrep
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      status: ${{ steps.gate.outputs.status }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
       - name: Analyser le commit avec les règles verrouillées
-        id: scan
+        id: semgrep-scan
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash semgrep/scan.sh "$GITHUB_SHA"
       - name: Publier les rapports Semgrep
-        id: artifact
-        if: ${{ !cancelled() }}
+        id: semgrep-artifact
+        if: ${{ !cancelled() && steps.semgrep-scan.outcome != 'skipped' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: semgrep-sast-${{ github.run_attempt }}
@@ -230,8 +228,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: Classer les résultats Semgrep
-        id: gate
-        if: ${{ !cancelled() && steps.scan.outcome == 'success' && steps.artifact.outcome == 'success' }}
+        id: semgrep-gate
+        if: ${{ !cancelled() && steps.semgrep-scan.outcome == 'success' && steps.semgrep-artifact.outcome == 'success' }}
         run: |
           python3 -B - <<'PY'
           import json
@@ -256,11 +254,16 @@ jobs:
           PY
 
   sca:
-    name: SCA · Dependency-Check
+    name: SCA
+    needs: sast
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
-      status: ${{ steps.gate.outputs.status }}
+      build: ${{ needs.sast.outputs.build }}
+      sonar: ${{ needs.sast.outputs.sonar }}
+      semgrep: ${{ needs.sast.outputs.semgrep }}
+      sca: ${{ steps.gate.outputs.status || 'TECHNICAL_FAIL' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -334,30 +337,36 @@ jobs:
               print(f"status={status}", file=out)
           PY
 
-  container:
-    name: Image unique · Trivy et ZAP
-    needs: build
+  docker:
+    name: DOCKER/TRIVY
+    needs: sca
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 48
     env:
       VULNADO_IMAGE: devsecops-final-vulnado:ci
-      COMPOSE_PROJECT_NAME: final-dast-${{ github.run_id }}-${{ github.run_attempt }}
-      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
       SCANNER_VERSION: '0.77.0'
     outputs:
-      image: ${{ steps.image.outcome }}
-      trivy: ${{ steps.trivy-gate.outputs.status }}
-      zap: ${{ steps.zap-gate.outputs.status }}
+      build: ${{ needs.sca.outputs.build }}
+      sonar: ${{ needs.sca.outputs.sonar }}
+      semgrep: ${{ needs.sca.outputs.semgrep }}
+      sca: ${{ needs.sca.outputs.sca }}
+      image_id: ${{ steps.image.outputs.image_id }}
+      image: ${{ (steps.transfer.outcome == 'success' && 'PASS') || (needs.sca.outputs.build == 'success' && 'TECHNICAL_FAIL') || 'INCOMPLETE' }}
+      trivy: ${{ steps.trivy-gate.outputs.status || (needs.sca.outputs.build == 'success' && 'TECHNICAL_FAIL' || 'INCOMPLETE') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: ${{ needs.sca.outputs.build == 'success' }}
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.sca.outputs.build == 'success' }}
         with:
           name: maven-build
           path: ${{ runner.temp }}/compile
       - name: Construire l’unique image à partir du JAR vérifié
         id: image
+        if: ${{ needs.sca.outputs.build == 'success' }}
         run: |
           tar -xf "$RUNNER_TEMP/compile/build.tar" \
             target/vulnado-0.0.1-SNAPSHOT.jar evidence/build-revision.txt evidence/jar.sha256
@@ -369,9 +378,30 @@ jobs:
           test "$(docker image inspect --format '{{index .Config.Healthcheck.Test 1}}' "$VULNADO_IMAGE")" = wget
           image_id=$(docker image inspect --format '{{.Id}}' "$VULNADO_IMAGE")
           [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf 'IMAGE_ID=%s\nDAST_REPORTS=%s/dast-reports\n' "$image_id" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+      - name: Archiver l’image pour le runner DAST
+        if: ${{ steps.image.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/vulnado-image"
+          cd "$RUNNER_TEMP/vulnado-image"
+          docker image save "$VULNADO_IMAGE" | gzip -1 > vulnado.tar.gz
+          sha256sum vulnado.tar.gz > image.sha256
+          printf '%s\n' "$GITHUB_SHA" > revision.txt
+      - name: Transmettre l’image exacte à ZAP
+        id: transfer
+        if: ${{ steps.image.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vulnado-image
+          path: ${{ runner.temp }}/vulnado-image/
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
       - name: Scanner l’image et le Dockerfile avec Trivy
         id: trivy-scan
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         timeout-minutes: 32
         run: bash scripts/trivy-ci.sh
       - name: Publier le rapport assaini Trivy
@@ -385,9 +415,61 @@ jobs:
             ${{ runner.temp }}/devsecops-final-trivy/publish/summary.md
           retention-days: 7
           if-no-files-found: error
+      - name: Classer le résultat Trivy après publication
+        id: trivy-gate
+        if: ${{ !cancelled() && steps.trivy-scan.outcome == 'success' && steps.trivy-artifact.outcome == 'success' }}
+        run: |
+          code=0
+          python3 -B scripts/trivy-ci-report.py enforce "$RUNNER_TEMP/devsecops-final-trivy/publish/report.json" || code=$?
+          case "$code" in
+            0) status=PASS ;;
+            1) status=SECURITY_FAIL ;;
+            *) status=TECHNICAL_FAIL ;;
+          esac
+          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+
+  dast:
+    name: DAST/ZAP
+    needs: docker
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      VULNADO_IMAGE: devsecops-final-vulnado:ci
+      COMPOSE_PROJECT_NAME: final-dast-${{ github.run_id }}-${{ github.run_attempt }}
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      IMAGE_ID: ${{ needs.docker.outputs.image_id }}
+    outputs:
+      build: ${{ needs.docker.outputs.build }}
+      sonar: ${{ needs.docker.outputs.sonar }}
+      semgrep: ${{ needs.docker.outputs.semgrep }}
+      sca: ${{ needs.docker.outputs.sca }}
+      image: ${{ needs.docker.outputs.image }}
+      trivy: ${{ needs.docker.outputs.trivy }}
+      zap: ${{ steps.zap-gate.outputs.status || (needs.docker.outputs.image == 'PASS' && 'TECHNICAL_FAIL' || 'INCOMPLETE') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: ${{ needs.docker.outputs.image == 'PASS' }}
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.docker.outputs.image == 'PASS' }}
+        with:
+          name: vulnado-image
+          path: ${{ runner.temp }}/vulnado-image
+      - name: Vérifier et charger l’image analysée
+        id: load-image
+        if: ${{ needs.docker.outputs.image == 'PASS' }}
+        run: |
+          cd "$RUNNER_TEMP/vulnado-image"
+          test "$(cat revision.txt)" = "$GITHUB_SHA"
+          sha256sum -c image.sha256
+          docker load --input vulnado.tar.gz
+          test "$(docker image inspect --format '{{.Id}}' "$VULNADO_IMAGE")" = "$IMAGE_ID"
+          printf 'DAST_REPORTS=%s/dast-reports\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Démarrer la cible ZAP isolée avec l’image analysée
         id: instance
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.load-image.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           mkdir -p "$DAST_REPORTS"
@@ -471,18 +553,6 @@ jobs:
             rm -- "$env_file"
           fi
           exit "$failed"
-      - name: Appliquer le seuil Trivy après publication et DAST
-        id: trivy-gate
-        if: ${{ !cancelled() && steps.trivy-scan.outcome == 'success' && steps.trivy-artifact.outcome == 'success' }}
-        run: |
-          code=0
-          python3 -B scripts/trivy-ci-report.py enforce "$RUNNER_TEMP/devsecops-final-trivy/publish/report.json" || code=$?
-          case "$code" in
-            0) status=PASS ;;
-            1) status=SECURITY_FAIL ;;
-            *) status=TECHNICAL_FAIL ;;
-          esac
-          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
       - name: Classer les résultats des deux Baseline
         id: zap-gate
         if: ${{ !cancelled() && steps.zap-scan.outcome == 'success' && steps.zap-artifact.outcome == 'success' && steps.cleanup.outcome == 'success' }}
@@ -511,23 +581,19 @@ jobs:
           printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
 
   verdict:
-    name: Verdict DevSecOps
+    name: VERDICT
     if: ${{ always() }}
-    needs: [build, sonar, semgrep, sca, container]
+    needs: dast
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     env:
-      BUILD_JOB: ${{ needs.build.result }}
-      SONAR_JOB: ${{ needs.sonar.result }}
-      SONAR_STATUS: ${{ needs.sonar.outputs.status }}
-      SEMGREP_JOB: ${{ needs.semgrep.result }}
-      SEMGREP_STATUS: ${{ needs.semgrep.outputs.status }}
-      SCA_JOB: ${{ needs.sca.result }}
-      SCA_STATUS: ${{ needs.sca.outputs.status }}
-      CONTAINER_JOB: ${{ needs.container.result }}
-      IMAGE_RESULT: ${{ needs.container.outputs.image }}
-      TRIVY_STATUS: ${{ needs.container.outputs.trivy }}
-      ZAP_STATUS: ${{ needs.container.outputs.zap }}
+      BUILD_RESULT: ${{ needs.dast.outputs.build }}
+      SONAR_STATUS: ${{ needs.dast.outputs.sonar }}
+      SEMGREP_STATUS: ${{ needs.dast.outputs.semgrep }}
+      SCA_STATUS: ${{ needs.dast.outputs.sca }}
+      IMAGE_STATUS: ${{ needs.dast.outputs.image }}
+      TRIVY_STATUS: ${{ needs.dast.outputs.trivy }}
+      ZAP_STATUS: ${{ needs.dast.outputs.zap }}
     steps:
       - name: Distinguer constats bloquants, erreurs et contrôles incomplets
         run: |
@@ -536,21 +602,15 @@ jobs:
 
           env = os.environ
 
-          def status(job, result=None):
-              if result:
-                  return result
-              if job == "failure":
-                  return "TECHNICAL_FAIL"
-              return "INCOMPLETE"
-
+          build = {"success": "PASS", "failure": "TECHNICAL_FAIL"}.get(env["BUILD_RESULT"], "INCOMPLETE")
           outcomes = {
-              "Maven et tests": status(env["BUILD_JOB"], "PASS" if env["BUILD_JOB"] == "success" else None),
-              "SonarQube": status(env["SONAR_JOB"], env["SONAR_STATUS"]),
-              "Semgrep": status(env["SEMGREP_JOB"], env["SEMGREP_STATUS"]),
-              "Dependency-Check": status(env["SCA_JOB"], env["SCA_STATUS"]),
-              "Construction Docker": status(env["CONTAINER_JOB"], "PASS" if env["IMAGE_RESULT"] == "success" else None),
-              "Trivy": status(env["CONTAINER_JOB"], env["TRIVY_STATUS"]),
-              "ZAP Baseline": status(env["CONTAINER_JOB"], env["ZAP_STATUS"]),
+              "Maven et tests": build,
+              "SonarQube": env["SONAR_STATUS"] or "INCOMPLETE",
+              "Semgrep": env["SEMGREP_STATUS"] or "INCOMPLETE",
+              "Dependency-Check": env["SCA_STATUS"] or "INCOMPLETE",
+              "Construction et transfert Docker": env["IMAGE_STATUS"] or "INCOMPLETE",
+              "Trivy": env["TRIVY_STATUS"] or "INCOMPLETE",
+              "ZAP Baseline": env["ZAP_STATUS"] or "INCOMPLETE",
           }
           technical = any(value in {"TECHNICAL_FAIL", "INCOMPLETE", "INCOMPLETE_WITH_FINDINGS"}
                           for value in outcomes.values())
