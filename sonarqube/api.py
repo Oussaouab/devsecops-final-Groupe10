@@ -17,7 +17,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 DIRECTORY = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("SONAR_STATE_DIR", Path.home() / ".local/state/devsecops-final-sonarqube")).resolve()
-PROJECT = "devsecops-final-vulnado"
+PROJECT = os.environ.get("SONAR_PROJECT_KEY", "devsecops-final-vulnado")
+TOKEN_FILE = f"analysis-token-{PROJECT}" if PROJECT != "devsecops-final-vulnado" else "analysis-token"
 SONAR_URL = "http://127.0.0.1:9000"
 HTTP = build_opener(ProxyHandler({}))
 
@@ -104,12 +105,12 @@ def provision():
         api("projects/create", {"project": PROJECT, "name": "DevSecOps final - Vulnado", "visibility": "private"},
             password, post=True)
 
-    if not (STATE / "analysis-token").exists():
+    if not (STATE / TOKEN_FILE).exists():
         token = api("user_tokens/generate", {"name": PROJECT + "-analysis", "type": "PROJECT_ANALYSIS_TOKEN",
                                            "projectKey": PROJECT}, password, post=True)
-        write_private("analysis-token", token["token"])
+        write_private(TOKEN_FILE, token["token"])
 
-    credential("analysis-token")
+    credential(TOKEN_FILE)
     print(f"Projet privé {PROJECT}, administrateur sécurisé et jeton d’analyse local.")
 
 

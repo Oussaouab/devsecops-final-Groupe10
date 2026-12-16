@@ -1,0 +1,15 @@
+# Inclure uniquement les entrées du build Maven.
+**
+!pom.xml
+!src/
+!src/**
+
+# Écarter aussi les fichiers locaux sensibles sous src/.
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore

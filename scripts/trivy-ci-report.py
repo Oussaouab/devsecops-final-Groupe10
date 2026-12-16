@@ -87,7 +87,7 @@ def blocking_counts(report):
     return {level: counts[level] for level in ("HIGH", "CRITICAL")}
 
 
-def prepare(work, tag, image_id, commit, version):
+def prepare(work, tag, image_id, commit, version, cache):
     field(tag, r"devsecops-final-vulnado:[a-z0-9][a-z0-9.-]{0,30}")
     field(image_id, r"sha256:[a-f0-9]{64}")
     field(commit, r"[a-f0-9]{40}")
@@ -134,8 +134,8 @@ def prepare(work, tag, image_id, commit, version):
     report = {
         "image": tag, "image_id": image_id, "source_commit": commit, "trivy_version": version,
         "databases": {
-            "vulnerability": database(work / "cache/db/metadata.json", 2),
-            "java": database(work / "cache/java-db/metadata.json", 1),
+            "vulnerability": database(cache / "db/metadata.json", 2),
+            "java": database(cache / "java-db/metadata.json", 1),
         },
         "configuration_rules": "embedded Trivy checks",
         "severity_counts": {level: counts[level] for level in LEVELS},
@@ -196,8 +196,8 @@ def enforce(path):
 
 def main():
     try:
-        if len(sys.argv) == 7 and sys.argv[1] == "prepare":
-            prepare(Path(sys.argv[2]), *sys.argv[3:])
+        if len(sys.argv) == 8 and sys.argv[1] == "prepare":
+            prepare(Path(sys.argv[2]), *sys.argv[3:7], Path(sys.argv[7]))
             return 0
         if len(sys.argv) == 3 and sys.argv[1] == "enforce":
             return enforce(Path(sys.argv[2]))
@@ -205,7 +205,7 @@ def main():
         # Raw data and exception details may contain sensitive values.
         print("Security Gate: TECHNICAL_FAIL (missing or inconsistent scan evidence)", file=sys.stderr)
         return 2
-    print("Usage: trivy-ci-report.py prepare WORK TAG IMAGE_ID SOURCE_COMMIT VERSION | enforce REPORT", file=sys.stderr)
+    print("Usage: trivy-ci-report.py prepare WORK TAG IMAGE_ID SOURCE_COMMIT VERSION CACHE | enforce REPORT", file=sys.stderr)
     return 2
 
 

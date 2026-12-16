@@ -5,10 +5,15 @@ umask 077
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 export GIT_OPTIONAL_LOCKS=0
-revision=$(git rev-parse --verify "${1:-HEAD}^{commit}")
+if [[ -n ${SEMGREP_SOURCE_DIR:-} ]]; then
+    revision=${SEMGREP_SOURCE_SHA:?Révision d’origine requise}
+else
+    revision=$(git rev-parse --verify "${1:-HEAD}^{commit}")
+fi
 image=semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
-mkdir -p semgrep/results
-report=$(mktemp -d "$root/semgrep/results/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+report_root=${SEMGREP_RESULTS_DIR:-"$root/semgrep/results"}
+mkdir -p "$report_root"
+report=$(mktemp -d "$report_root/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT
 printf 'Rapports Semgrep : %s\n' "$report"
@@ -17,15 +22,21 @@ git status --short --branch > "$report/git-state.txt"
 cp semgrep/rules.lock "$report/"
 
 # Match the SonarQube roots and image exclusion against the exact Git tree.
+roots=(src/main src/test client internal_site pom.xml Dockerfile compose.yaml sonarqube/compose.yml)
 files=()
-while IFS= read -r -d '' path; do
-    [[ "$path" == client/images/* ]] || files+=("$path")
-done < <(git ls-tree -rz --name-only "$revision" -- \
-    src/main src/test client internal_site pom.xml Dockerfile \
-    compose.yaml sonarqube/compose.yml)
+if [[ -n ${SEMGREP_SOURCE_DIR:-} ]]; then
+    while IFS= read -r -d '' path; do
+        [[ "$path" == client/images/* ]] || files+=("$path")
+    done < <(cd "$SEMGREP_SOURCE_DIR" && find "${roots[@]}" -type f -print0 | sort -z)
+    (cd "$SEMGREP_SOURCE_DIR" && tar -cf - -- "${files[@]}") | tar -xf - -C "$snapshot"
+else
+    while IFS= read -r -d '' path; do
+        [[ "$path" == client/images/* ]] || files+=("$path")
+    done < <(git ls-tree -rz --name-only "$revision" -- "${roots[@]}")
+    git archive "$revision" -- "${files[@]}" | tar -xf - -C "$snapshot"
+fi
 test "${#files[@]}" -gt 0
 printf '%s\n' "${files[@]}" > "$report/targets.txt"
-git archive "$revision" -- "${files[@]}" | tar -xf - -C "$snapshot"
 (cd "$snapshot"; sha256sum -- "${files[@]}") > "$report/source-sha256.txt"
 
 # Only the public, pinned rules are requested over HTTPS.

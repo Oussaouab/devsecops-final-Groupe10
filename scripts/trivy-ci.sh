@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+scanner="$RUNNER_TEMP/devsecops-final-trivy"
+if [[ ${1:-} != scan ]]; then
 (
 umask 077
 work="$RUNNER_TEMP/devsecops-final-trivy"
@@ -42,14 +45,20 @@ work="$RUNNER_TEMP/devsecops-final-trivy"
   --java-db-repository public.ecr.aws/aquasecurity/trivy-java-db:1
 )
 
+fi
+if [[ ${1:-} == prepare ]]; then
+    exit 0
+fi
+
 (
 umask 077
-work="$RUNNER_TEMP/devsecops-final-trivy"
-mkdir -m 700 "$work/raw"
-flags=(--config '' --cache-dir "$work/cache" --timeout 10m)
+work=${TRIVY_REPORT_DIR:-"$scanner"}
+mkdir -p -m 700 "$work/raw"
+cd "${TRIVY_CONTEXT:-$root}"
+flags=(--config '' --cache-dir "$scanner/cache" --timeout 10m)
 report=(--skip-check-update --ignorefile '' --format json --exit-code 0
   --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL)
-if ! "$work/trivy" "${flags[@]}" image "${report[@]}" --image-src docker \
+if ! "$scanner/trivy" "${flags[@]}" image "${report[@]}" --image-src docker \
   --scanners vuln,secret --image-config-scanners misconfig,secret \
   --pkg-types os,library --list-all-pkgs --offline-scan --secret-config '' \
   --skip-db-update --skip-java-db-update --cache-backend memory --no-progress \
@@ -57,7 +66,7 @@ if ! "$work/trivy" "${flags[@]}" image "${report[@]}" --image-src docker \
   echo "::error::Technical failure during the image scan"
   exit 2
 fi
-if ! "$work/trivy" "${flags[@]}" config "${report[@]}" \
+if ! "$scanner/trivy" "${flags[@]}" config "${report[@]}" \
   --misconfig-scanners dockerfile --include-non-failures \
   --output "$work/raw/dockerfile.json" Dockerfile >"$work/raw/dockerfile.log" 2>&1; then
   echo "::error::Technical failure during the Dockerfile scan"
@@ -67,14 +76,14 @@ echo 'Image and Dockerfile scans completed'
 )
 
 (
-work="$RUNNER_TEMP/devsecops-final-trivy"
-python3 scripts/trivy-ci-report.py prepare "$work" "$VULNADO_IMAGE" "$IMAGE_ID" "$GITHUB_SHA" "$SCANNER_VERSION"
+work=${TRIVY_REPORT_DIR:-"$scanner"}
+python3 "$root/scripts/trivy-ci-report.py" prepare "$work" "$VULNADO_IMAGE" "$IMAGE_ID" "${TRIVY_SOURCE_REVISION:-$GITHUB_SHA}" "$SCANNER_VERSION" "$scanner/cache"
 )
 
 (
 umask 077
-work="$RUNNER_TEMP/devsecops-final-trivy"
-if ! "$work/trivy" --config '' --cache-dir "$work/cache" fs \
+work=${TRIVY_REPORT_DIR:-"$scanner"}
+if ! "$scanner/trivy" --config '' --cache-dir "$scanner/cache" fs \
   --scanners secret --secret-config '' --ignorefile '' --skip-check-update \
   --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --format json \
   --output "$work/raw/publication-check.json" "$work/publish" >"$work/raw/publication-check.log" 2>&1; then

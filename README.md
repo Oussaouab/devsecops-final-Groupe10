@@ -39,3 +39,7 @@ Le [run de validation nº 49892741450](https://github.com/Oussaouab/devsecops-fi
 **Wazuh a validé la supervision de la cible Ubuntu du Workshop 6.** L’agent `001` collecte les journaux SSH et sudo et remonte l’inventaire de cette cible. **La collecte des journaux Vulnado n’est pas intégrée.** Les preuves Wazuh se rapportent au laboratoire. [Périmètre et preuves Wazuh](docs/wazuh/README.md)
 
 [Déroulé de soutenance du 17 décembre 2026](docs/soutenance.md)
+
+## Comparaison avant/après dans la CI
+
+Le workflow reconstitue les références historiques pour SonarQube et Semgrep, analyse les deux POM W3 avec Dependency-Check et compare l’image de référence avant W5 à l’image livrée avec Trivy. Le tableau du job VERDICT et l’artefact `avant-apres` proviennent des rapports de cette même exécution. [Références et corrections reprises](comparaison/README.md)
