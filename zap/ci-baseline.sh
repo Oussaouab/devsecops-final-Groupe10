@@ -28,9 +28,9 @@ do
 
   case "$code" in
     0) printf 'Baseline réussi pour %s\n' "$target" ;;
-    1) printf '::error::Règle classée FAIL sur %s (code ZAP 1)\n' "$target"; failed=1 ;;
+    1) printf '::error::Règle classée FAIL sur %s (code ZAP 1)\n' "$target"; failed=$((failed == 2 ? 2 : 1)) ;;
     2) printf '::warning::Avertissements Baseline sur %s (code ZAP 2)\n' "$target" ;;
-    *) printf '::error::Échec technique de ZAP sur %s (code %s)\n' "$target" "$code"; failed=1 ;;
+    *) printf '::error::Échec technique de ZAP sur %s (code %s)\n' "$target" "$code"; failed=2 ;;
   esac
 
   if [[ "$code" == 0 || "$code" == 1 || "$code" == 2 ]]; then
@@ -52,7 +52,7 @@ if not re.search(r"<html\b", Path(html_report).read_text(), re.IGNORECASE):
 PY
     then
       printf '::error::Rapports absents ou non exploitables pour %s\n' "$target"
-      failed=1
+      failed=2
     fi
   fi
 done

@@ -77,6 +77,16 @@ def database(path, schema):
     return {"schema": schema, **{k: v.isoformat() for k, v in stamps.items()}}
 
 
+def blocking_counts(report):
+    findings = [*report["vulnerabilities"], *report["image_configuration"]["findings"],
+                *report["dockerfile_configuration"]["findings"]]
+    counts = Counter(item["severity"] for item in findings if item["severity"] in ("HIGH", "CRITICAL"))
+    for item in report["secrets"]:
+        if item["severity"] in ("HIGH", "CRITICAL"):
+            counts[item["severity"]] += item["count"]
+    return {level: counts[level] for level in ("HIGH", "CRITICAL")}
+
+
 def prepare(work, tag, image_id, commit, version):
     field(tag, r"devsecops-final-vulnado:[a-z0-9][a-z0-9.-]{0,30}")
     field(image_id, r"sha256:[a-f0-9]{64}")
@@ -121,7 +131,6 @@ def prepare(work, tag, image_id, commit, version):
 
     counts = Counter(item["severity"] for item in vulnerabilities)
     priorities = [item for item in vulnerabilities if item["severity"] in ("HIGH", "CRITICAL")]
-    decision = "SECURITY_FAIL" if priorities else "PASS"
     report = {
         "image": tag, "image_id": image_id, "source_commit": commit, "trivy_version": version,
         "databases": {
@@ -142,12 +151,16 @@ def prepare(work, tag, image_id, commit, version):
             {"scope": scope, "rule": rule, "severity": level, "count": count}
             for (scope, rule, level), count in sorted(secrets.items())
         ],
-        "gate": decision,
     }
+    report["blocking_counts"] = blocking_counts(report)
+    decision = "SECURITY_FAIL" if any(report["blocking_counts"].values()) else "PASS"
+    report["gate"] = decision
     summary = [
         f"## Security Gate — {decision}", "",
         f"Image: `{tag}` (`{image_id}`)", "",
         f"Vulnado source: `{commit}` · Trivy `{version}`", "",
+        "Blocking findings across all scanners: "
+        f"HIGH={report['blocking_counts']['HIGH']}, CRITICAL={report['blocking_counts']['CRITICAL']}", "",
         "| Severity | Findings |", "|---|---:|",
         *(f"| {level} | {counts[level]} |" for level in reversed(LEVELS)),
         f"| **Total** | **{len(vulnerabilities)}** |", "",
@@ -173,10 +186,12 @@ def enforce(path):
     require(report["severity_counts"] == {level: counts[level] for level in LEVELS}, "severity totals disagree")
     priority = [item for item in published if item["severity"] in ("HIGH", "CRITICAL")]
     require(report["high_and_critical"] == priority, "inconsistent priority inventory")
-    decision = "SECURITY_FAIL" if priority else "PASS"
+    blocking = blocking_counts(report)
+    require(report["blocking_counts"] == blocking, "inconsistent blocking totals")
+    decision = "SECURITY_FAIL" if any(blocking.values()) else "PASS"
     require(report["gate"] == decision, "inconsistent security gate result")
-    print(f"Security Gate: {decision} (HIGH={counts['HIGH']}, CRITICAL={counts['CRITICAL']})")
-    return 1 if priority else 0
+    print(f"Security Gate: {decision} (HIGH={blocking['HIGH']}, CRITICAL={blocking['CRITICAL']})")
+    return 1 if any(blocking.values()) else 0
 
 
 def main():

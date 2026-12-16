@@ -41,26 +41,41 @@ mkdir -p "$work/source/sonarqube"
 cp -R src client internal_site pom.xml Dockerfile compose.yaml .gitignore "$work/source/"
 cp sonarqube/compose.yml sonarqube/sonar-project.properties "$work/source/sonarqube/"
 docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}' \
-    "$compiler" "$scanner" > "$results/images.txt"
+    "$scanner" > "$results/images.txt"
 printf 'Rapports locaux : %s\n' "$results"
 
-docker run --rm --pull never --user "$owner" \
-    --mount "type=bind,source=$work/source,target=/source,readonly" \
-    --mount "type=bind,source=$work,target=/work" \
-    --env MAVEN_CONFIG=/work/m2 \
-    "$compiler" bash -euc '
-        mkdir -p /work/build
-        cd /work/build
-        cp -R /source/pom.xml /source/src .
-        cp -a "$JAVA_HOME" /work/jdk8
-        mvn -version
-        mvn -B -ntp -Dmaven.repo.local=/work/m2/repository clean package \
-            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
-            -DincludeScope=runtime -DoutputDirectory=/work/build/libraries
-        mvn -B -ntp -Dmaven.repo.local=/work/m2/repository \
-            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
-            -DincludeScope=test -DoutputDirectory=/work/build/test-libraries
-    ' 2>&1 | tee "$results/maven.log"
+mounts=()
+if [[ -n ${SONAR_BUILD_DIR:-} ]]; then
+    build=$(realpath -- "$SONAR_BUILD_DIR")
+    jdk=$(realpath -- "${SONAR_JDK_HOME:?JDK 8 required for the prepared build}")
+    test -d "$build/target/classes"
+    test -d "$build/target/test-classes"
+    test -d "$build/target/surefire-reports"
+    test -d "$build/libraries"
+    test -d "$build/test-libraries"
+    test -x "$jdk/bin/java"
+    mounts=(--mount "type=bind,source=$build,target=/work/build,readonly"
+        --mount "type=bind,source=$jdk,target=/work/jdk8,readonly")
+else
+    docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}'         "$compiler" >> "$results/images.txt"
+    docker run --rm --pull never --user "$owner" \
+        --mount "type=bind,source=$work/source,target=/source,readonly" \
+        --mount "type=bind,source=$work,target=/work" \
+        --env MAVEN_CONFIG=/work/m2 \
+        "$compiler" bash -euc '
+            mkdir -p /work/build
+            cd /work/build
+            cp -R /source/pom.xml /source/src .
+            cp -a "$JAVA_HOME" /work/jdk8
+            mvn -version
+            mvn -B -ntp -Dmaven.repo.local=/work/m2/repository clean package \
+                org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                -DincludeScope=runtime -DoutputDirectory=/work/build/libraries
+            mvn -B -ntp -Dmaven.repo.local=/work/m2/repository \
+                org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                -DincludeScope=test -DoutputDirectory=/work/build/test-libraries
+        ' 2>&1 | tee "$results/maven.log"
+fi
 
 mkdir "$work/scan" "$work/scanner-home"
 docker run --rm --pull never --user "$owner" --network "$project_network" \
@@ -69,6 +84,7 @@ docker run --rm --pull never --user "$owner" --network "$project_network" \
     --mount "type=bind,source=$git_directory,target=/usr/src/.git,readonly" \
     --mount "type=bind,source=$work,target=/work" \
     --mount "type=bind,source=$results,target=/evidence" \
+    "${mounts[@]}" \
     --env SONAR_HOST_URL --env SONAR_TOKEN --env SONAR_USER_HOME=/work/scanner-home \
     "$scanner" \
     -Dproject.settings=/usr/src/sonarqube/sonar-project.properties \

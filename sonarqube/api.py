@@ -101,7 +101,7 @@ def provision():
     except HTTPError as error:
         if error.code != 404:
             raise
-        api("projects/create", {"project": PROJECT, "name": "Workshop 2 - Vulnado", "visibility": "private"},
+        api("projects/create", {"project": PROJECT, "name": "DevSecOps final - Vulnado", "visibility": "private"},
             password, post=True)
 
     if not (STATE / "analysis-token").exists():

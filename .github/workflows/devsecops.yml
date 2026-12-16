@@ -1,0 +1,570 @@
+name: DevSecOps global
+
+on:
+  push:
+    branches: [devsecops-integration, main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Maven · Java 8 et tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Mettre en cache les dépendances Maven Java 8
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.m2/repository
+          key: maven-java8-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-java8-${{ runner.os }}-${{ runner.arch }}-
+      - name: Compiler, tester et préparer les bibliothèques SonarQube
+        run: |
+          mkdir -p evidence "$HOME/.m2/repository"
+          image=maven:3.9.13-eclipse-temurin-8-noble@sha256:2f03e56f9b170eedbb03af53815f526845962673fda1515371a7550f30b007ea
+          docker run --rm --user "$(id -u):$(id -g)" --workdir /workspace \
+            --mount "type=bind,source=$PWD,target=/workspace" \
+            --mount "type=bind,source=$HOME/.m2/repository,target=/maven-cache" \
+            --env HOME=/tmp --env MAVEN_CONFIG=/maven-cache "$image" bash -euc '
+              maven=(mvn -B -ntp -Dmaven.repo.local=/maven-cache)
+              "${maven[@]}" -version
+              "${maven[@]}" clean package
+              "${maven[@]}" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                -DincludeScope=runtime -DoutputDirectory=/workspace/libraries
+              "${maven[@]}" org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                -DincludeScope=test -DoutputDirectory=/workspace/test-libraries
+            ' 2>&1 | tee evidence/maven.log
+      - name: Vérifier les résultats Surefire
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          suites = [ElementTree.parse(path).getroot()
+                    for path in Path("target/surefire-reports").glob("TEST-*.xml")]
+          tests, failures, errors, skipped = (
+              sum(int(suite.attrib[key]) for suite in suites)
+              for key in ("tests", "failures", "errors", "skipped")
+          )
+          message = f"Maven : {tests} tests, {failures} échec(s), {errors} erreur(s), {skipped} ignoré(s)."
+          print(message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print(message, file=out)
+          if tests < 6 or failures or errors or skipped:
+              raise SystemExit("La suite attendue doit être exécutée et réussir.")
+          PY
+      - name: Publier les rapports Maven
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: maven-tests-${{ github.run_attempt }}
+          path: |
+            evidence/maven.log
+            target/surefire-reports/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Préparer le build commun
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > evidence/build-revision.txt
+          sha256sum target/vulnado-0.0.1-SNAPSHOT.jar > evidence/jar.sha256
+          tar -cf "$RUNNER_TEMP/build.tar" \
+            target/vulnado-0.0.1-SNAPSHOT.jar target/classes target/test-classes \
+            target/surefire-reports libraries test-libraries evidence/build-revision.txt evidence/jar.sha256
+      - name: Transmettre le build à SonarQube et Docker
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: maven-build
+          path: ${{ runner.temp }}/build.tar
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: error
+
+  sonar:
+    name: SAST · SonarQube
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: final-sonar-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '8'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven-build
+          path: ${{ runner.temp }}/compile
+      - name: Préparer le build et l’instance éphémère
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p "$RUNNER_TEMP/compile/build" sonarqube/results/ci
+          build="$RUNNER_TEMP/compile/build"
+          tar -xf "$RUNNER_TEMP/compile/build.tar" -C "$build"
+          (cd "$build" && test "$(cat evidence/build-revision.txt)" = "$GITHUB_SHA" && sha256sum -c evidence/jar.sha256)
+          printf 'SONAR_STATE_DIR=%s/final-sonar-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          printf 'SONAR_BUILD_DIR=%s\n' "$build" >> "$GITHUB_ENV"
+          printf 'SONAR_JDK_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
+          {
+            test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64 || exit 1
+            test "$(nproc)" -ge 2 || exit 1
+            awk '/MemTotal:/ {if ($2 < 4 * 1024 * 1024) exit 1; print}' /proc/meminfo || exit 1
+            if (( $(sysctl -n vm.max_map_count) < 524288 )); then
+              sudo sysctl -w vm.max_map_count=524288 || exit 1
+            fi
+            test "$(sysctl -n fs.file-max)" -ge 131072 || exit 1
+            for image in sonarqube:26.11.0.134175-community postgres:16.16-bookworm \
+                sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0; do
+              docker pull "$image" || exit 1
+            done
+            docker_root=$(docker info --format '{{.DockerRootDir}}') || exit 1
+            sudo df -Pk "$docker_root" | awk 'NR == 2 {
+              if ($2 < 30 * 1000 * 1000 / 1024 || $4 * 10 < $2) exit 1
+            }'
+          } 2>&1 | tee sonarqube/results/ci/runner.log
+      - name: Démarrer et analyser
+        id: scan
+        run: |
+          {
+            python3 -B sonarqube/api.py start &&
+            python3 -B sonarqube/api.py provision
+          } 2>&1 | tee sonarqube/results/ci/provision.log
+          export SONAR_DOCKER_NETWORK="${COMPOSE_PROJECT_NAME}_default"
+          bash sonarqube/scan.sh
+      - name: Publier les rapports SonarQube
+        id: artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sonar-sast-${{ github.run_attempt }}
+          path: |
+            sonarqube/results/*/*.log
+            sonarqube/results/*/*.json
+            sonarqube/results/*/*.tsv
+            sonarqube/results/*/*.txt
+            sonarqube/results/*/sonar-project.properties
+          retention-days: 7
+          if-no-files-found: error
+      - name: Nettoyer l’instance de ce job
+        id: cleanup
+        if: ${{ always() && env.SONAR_STATE_DIR != '' }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$SONAR_STATE_DIR" == "$RUNNER_TEMP"/final-sonar-* ]]
+          if [[ -f "$SONAR_STATE_DIR/compose.env" ]]; then
+            trap 'rm -rf -- "$SONAR_STATE_DIR"' EXIT
+            docker compose --env-file "$SONAR_STATE_DIR/compose.env" -f sonarqube/compose.yml down --volumes
+          fi
+      - name: Lire les conditions réellement évaluées
+        id: gate
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' && steps.artifact.outcome == 'success' && steps.cleanup.outcome == 'success' }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report, = Path("sonarqube/results").glob("*/quality-gate.json")
+          gate = json.loads(report.read_text())["projectStatus"]
+          evaluated = [item for item in gate["conditions"] if item["status"] in {"OK", "WARN", "ERROR"}]
+          status = "INCOMPLETE"
+          if gate["status"] == "ERROR":
+              status = "SECURITY_FAIL"
+          elif gate["status"] == "OK" and evaluated:
+              status = "PASS"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"## SonarQube · {gate['status']} · {len(evaluated)} condition(s) évaluée(s)", file=summary)
+              if not evaluated:
+                  print("Aucune condition évaluée. Le Quality Gate ne constitue pas une validation complète.", file=summary)
+              for item in evaluated:
+                  print(f"- {item['metricKey']} — {item['status']} "
+                        f"(mesure {item.get('actualValue', 'absente')}, seuil {item.get('errorThreshold', 'absent')})",
+                        file=summary)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"status={status}", file=out)
+          PY
+
+  semgrep:
+    name: SAST · Semgrep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Analyser le commit avec les règles verrouillées
+        id: scan
+        run: bash semgrep/scan.sh "$GITHUB_SHA"
+      - name: Publier les rapports Semgrep
+        id: artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: semgrep-sast-${{ github.run_attempt }}
+          path: |
+            semgrep/results/*/*.json
+            semgrep/results/*/*.sarif
+            semgrep/results/*/*.tsv
+            semgrep/results/*/*.log
+            semgrep/results/*/*.txt
+            semgrep/results/*/rules.lock
+          retention-days: 7
+          if-no-files-found: error
+      - name: Classer les résultats Semgrep
+        id: gate
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' && steps.artifact.outcome == 'success' }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report, = Path("semgrep/results").glob("*/summary.json")
+          data = json.loads(report.read_text())
+          if data["commit"] != os.environ["GITHUB_SHA"] or data["targets_scanned"] <= 0 or data["rule_files"] <= 0:
+              raise SystemExit("Révision ou couverture de scan Semgrep invalide.")
+          status = "PASS"
+          if data["findings"]:
+              status = "SECURITY_FAIL"
+          if data["parser_warnings"] or data["errors"]:
+              status = "INCOMPLETE_WITH_FINDINGS" if data["findings"] else "INCOMPLETE"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"Semgrep · {data['targets_scanned']}/{data['targets_submitted']} fichiers, "
+                    f"{data['findings']} constats, {data['parser_warnings']} avertissements de parsing "
+                    f"et {data['errors']} erreurs.", file=summary)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"status={status}", file=out)
+          PY
+
+  sca:
+    name: SCA · Dependency-Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Restaurer la base NVD
+        id: nvd-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .m2/dependency-check-data
+          key: nvd-${{ runner.os }}-${{ runner.arch }}-13.0.0-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nvd-${{ runner.os }}-${{ runner.arch }}-13.0.0-
+      - name: Mettre à jour la base NVD
+        id: nvd-update
+        run: mvn -B -ntp org.owasp:dependency-check-maven:13.0.0:update-only
+      - name: Enregistrer la base mise à jour
+        if: ${{ steps.nvd-update.outcome == 'success' && steps.nvd-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .m2/dependency-check-data
+          key: ${{ steps.nvd-cache.outputs.cache-primary-key }}
+      - name: Analyser les dépendances et enregistrer le statut Maven
+        id: scan
+        run: |
+          mkdir -p target
+          set +e
+          mvn -B -ntp org.owasp:dependency-check-maven:13.0.0:check 2>&1 | tee target/dependency-check.log
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          test "${codes[1]}" -eq 0
+          printf 'exit_code=%s\n' "${codes[0]}" >> "$GITHUB_OUTPUT"
+      - name: Publier les rapports SCA
+        id: artifact
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dependency-check-${{ github.run_attempt }}
+          path: |
+            target/dependency-check-report.html
+            target/dependency-check-report.json
+            target/dependency-check.log
+          retention-days: 7
+          if-no-files-found: error
+      - name: Classer le résultat Dependency-Check
+        id: gate
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' && steps.artifact.outcome == 'success' }}
+        env:
+          MAVEN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path("target")
+          report = json.loads((directory / "dependency-check-report.json").read_text())
+          html = directory / "dependency-check-report.html"
+          if not report["dependencies"] or not html.stat().st_size:
+              raise SystemExit("Rapports Dependency-Check incomplets.")
+          if os.environ["MAVEN_EXIT_CODE"] == "0":
+              status = "PASS"
+          else:
+              log = (directory / "dependency-check.log").read_text(errors="replace")
+              marker = "vulnerabilities that have a CVSS score greater than or equal to '7.0'"
+              status = "SECURITY_FAIL" if marker in log else "TECHNICAL_FAIL"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"status={status}", file=out)
+          PY
+
+  container:
+    name: Image unique · Trivy et ZAP
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VULNADO_IMAGE: devsecops-final-vulnado:ci
+      COMPOSE_PROJECT_NAME: final-dast-${{ github.run_id }}-${{ github.run_attempt }}
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      SCANNER_VERSION: '0.77.0'
+    outputs:
+      image: ${{ steps.image.outcome }}
+      trivy: ${{ steps.trivy-gate.outputs.status }}
+      zap: ${{ steps.zap-gate.outputs.status }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven-build
+          path: ${{ runner.temp }}/compile
+      - name: Construire l’unique image à partir du JAR vérifié
+        id: image
+        run: |
+          tar -xf "$RUNNER_TEMP/compile/build.tar" \
+            target/vulnado-0.0.1-SNAPSHOT.jar evidence/build-revision.txt evidence/jar.sha256
+          test "$(cat evidence/build-revision.txt)" = "$GITHUB_SHA"
+          sha256sum -c evidence/jar.sha256
+          docker build --platform linux/amd64 --target ci --progress=plain -t "$VULNADO_IMAGE" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$VULNADO_IMAGE")" = linux/amd64
+          test "$(docker image inspect --format '{{.Config.User}}' "$VULNADO_IMAGE")" = 1000:1000
+          test "$(docker image inspect --format '{{index .Config.Healthcheck.Test 1}}' "$VULNADO_IMAGE")" = wget
+          image_id=$(docker image inspect --format '{{.Id}}' "$VULNADO_IMAGE")
+          [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'IMAGE_ID=%s\nDAST_REPORTS=%s/dast-reports\n' "$image_id" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Scanner l’image et le Dockerfile avec Trivy
+        id: trivy-scan
+        timeout-minutes: 32
+        run: bash scripts/trivy-ci.sh
+      - name: Publier le rapport assaini Trivy
+        id: trivy-artifact
+        if: ${{ !cancelled() && steps.trivy-scan.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trivy-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/devsecops-final-trivy/publish/report.json
+            ${{ runner.temp }}/devsecops-final-trivy/publish/summary.md
+          retention-days: 7
+          if-no-files-found: error
+      - name: Démarrer la cible ZAP isolée avec l’image analysée
+        id: instance
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$DAST_REPORTS"
+          docker build --progress=plain -t devsecops-final-client:ci client
+          docker build --progress=plain -t devsecops-final-internal-site:ci internal_site
+          docker pull postgres:16-bookworm
+          docker pull "$ZAP_IMAGE"
+          umask 077
+          db_password=$(openssl rand -hex 32)
+          demo_password=$(openssl rand -hex 32)
+          printf '::add-mask::%s\n' "$db_password" "$demo_password"
+          env_file="$RUNNER_TEMP/final-dast.env"
+          printf 'DAST_DB_PASSWORD=%s\nDAST_DEMO_PASSWORD=%s\n' "$db_password" "$demo_password" > "$env_file"
+          compose=(docker compose --env-file "$env_file" -f compose.yaml)
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up --detach --no-build --pull never --wait --wait-timeout 120
+          "${compose[@]}" ps --all | tee "$DAST_REPORTS/compose-ps.log"
+          network="${COMPOSE_PROJECT_NAME}_lab"
+          test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
+          for service in db vulnado client internal_site; do
+            cid=$("${compose[@]}" ps -q "$service")
+            test "$(docker inspect --format '{{.State.Running}} {{len .HostConfig.PortBindings}} {{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{end}}' "$cid")" = "true 0 $network"
+          done
+          test "$(docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q vulnado)")" = "$IMAGE_ID"
+          printf '%s  %s\n' "$IMAGE_ID" "$VULNADO_IMAGE" > "$DAST_REPORTS/vulnado-image.txt"
+          docker run --rm --pull never --name "${COMPOSE_PROJECT_NAME}-http" \
+            --network "$network" --entrypoint bash "$ZAP_IMAGE" -euo pipefail -c '
+            for pair in "200 http://client:8080/login.html" \
+                "200 http://internal_site:8080/" "401 http://vulnado:8080/comments"; do
+              read -r expected url <<< "$pair"
+              code=000
+              for attempt in {1..10}; do
+                if code=$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" --max-time 2 "$url") &&
+                  [[ "$code" == "$expected" ]]; then
+                  break
+                fi
+                sleep 2
+              done
+              printf "%s\t%s\t%s\n" "$url" "$expected" "$code"
+              test "$code" = "$expected"
+            done' | tee "$DAST_REPORTS/http.tsv"
+      - name: Exécuter les deux Baseline passifs
+        id: zap-scan
+        if: ${{ !cancelled() && steps.instance.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          sudo install -d -m 2770 -o 1000 -g "$(id -g)" "$DAST_REPORTS/zap"
+          code=0
+          bash zap/ci-baseline.sh "$DAST_REPORTS/zap" || code=$?
+          printf 'exit_code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+      - name: Publier les preuves DAST disponibles
+        id: zap-artifact
+        if: ${{ !cancelled() && steps.instance.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zap-baseline-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dast-reports/*.log
+            ${{ runner.temp }}/dast-reports/*.tsv
+            ${{ runner.temp }}/dast-reports/*.txt
+            ${{ runner.temp }}/dast-reports/zap/baseline-*.json
+            ${{ runner.temp }}/dast-reports/zap/baseline-*.html
+            ${{ runner.temp }}/dast-reports/zap/baseline-*.log
+            ${{ runner.temp }}/dast-reports/zap/baseline-results.tsv
+          retention-days: 7
+          if-no-files-found: error
+      - name: Retirer les ressources DAST de ce job
+        id: cleanup
+        if: ${{ always() && steps.instance.outcome != 'skipped' }}
+        run: |
+          failed=0
+          for suffix in http zap-client zap-api; do
+            name="${COMPOSE_PROJECT_NAME}-$suffix"
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              docker rm -f "$name" || failed=1
+            fi
+          done
+          env_file="$RUNNER_TEMP/final-dast.env"
+          if [[ -f "$env_file" ]]; then
+            docker compose --env-file "$env_file" -f compose.yaml down --volumes || failed=1
+            rm -- "$env_file"
+          fi
+          exit "$failed"
+      - name: Appliquer le seuil Trivy après publication et DAST
+        id: trivy-gate
+        if: ${{ !cancelled() && steps.trivy-scan.outcome == 'success' && steps.trivy-artifact.outcome == 'success' }}
+        run: |
+          code=0
+          python3 -B scripts/trivy-ci-report.py enforce "$RUNNER_TEMP/devsecops-final-trivy/publish/report.json" || code=$?
+          case "$code" in
+            0) status=PASS ;;
+            1) status=SECURITY_FAIL ;;
+            *) status=TECHNICAL_FAIL ;;
+          esac
+          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+      - name: Classer les résultats des deux Baseline
+        id: zap-gate
+        if: ${{ !cancelled() && steps.zap-scan.outcome == 'success' && steps.zap-artifact.outcome == 'success' && steps.cleanup.outcome == 'success' }}
+        env:
+          ZAP_EXIT_CODE: ${{ steps.zap-scan.outputs.exit_code }}
+        run: |
+          results="$DAST_REPORTS/zap/baseline-results.tsv"
+          test "$(wc -l < "$results")" -eq 2
+          case "$ZAP_EXIT_CODE" in
+            0)
+              status=PASS
+              if awk -F '\t' '$2 == 2 {warn=1} END {exit !warn}' "$results"; then
+                status=WARN
+              fi
+              ;;
+            1) status=SECURITY_FAIL ;;
+            *) status=TECHNICAL_FAIL ;;
+          esac
+          {
+            printf '## ZAP Baseline · %s\n\n' "$status"
+            printf '| Cible | Code ZAP | Durée (s) |\n|---|---:|---:|\n'
+            while IFS=$'\t' read -r target code seconds; do
+              printf '| %s | %s | %s |\n' "$target" "$code" "$seconds"
+            done < "$results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+
+  verdict:
+    name: Verdict DevSecOps
+    if: ${{ always() }}
+    needs: [build, sonar, semgrep, sca, container]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      BUILD_JOB: ${{ needs.build.result }}
+      SONAR_JOB: ${{ needs.sonar.result }}
+      SONAR_STATUS: ${{ needs.sonar.outputs.status }}
+      SEMGREP_JOB: ${{ needs.semgrep.result }}
+      SEMGREP_STATUS: ${{ needs.semgrep.outputs.status }}
+      SCA_JOB: ${{ needs.sca.result }}
+      SCA_STATUS: ${{ needs.sca.outputs.status }}
+      CONTAINER_JOB: ${{ needs.container.result }}
+      IMAGE_RESULT: ${{ needs.container.outputs.image }}
+      TRIVY_STATUS: ${{ needs.container.outputs.trivy }}
+      ZAP_STATUS: ${{ needs.container.outputs.zap }}
+    steps:
+      - name: Distinguer constats bloquants, erreurs et contrôles incomplets
+        run: |
+          python3 -B - <<'PY'
+          import os
+
+          env = os.environ
+
+          def status(job, result=None):
+              if result:
+                  return result
+              if job == "failure":
+                  return "TECHNICAL_FAIL"
+              return "INCOMPLETE"
+
+          outcomes = {
+              "Maven et tests": status(env["BUILD_JOB"], "PASS" if env["BUILD_JOB"] == "success" else None),
+              "SonarQube": status(env["SONAR_JOB"], env["SONAR_STATUS"]),
+              "Semgrep": status(env["SEMGREP_JOB"], env["SEMGREP_STATUS"]),
+              "Dependency-Check": status(env["SCA_JOB"], env["SCA_STATUS"]),
+              "Construction Docker": status(env["CONTAINER_JOB"], "PASS" if env["IMAGE_RESULT"] == "success" else None),
+              "Trivy": status(env["CONTAINER_JOB"], env["TRIVY_STATUS"]),
+              "ZAP Baseline": status(env["CONTAINER_JOB"], env["ZAP_STATUS"]),
+          }
+          technical = any(value in {"TECHNICAL_FAIL", "INCOMPLETE", "INCOMPLETE_WITH_FINDINGS"}
+                          for value in outcomes.values())
+          security = any(value in {"SECURITY_FAIL", "INCOMPLETE_WITH_FINDINGS"} for value in outcomes.values())
+          unexpected = any(value not in {"PASS", "WARN", "TECHNICAL_FAIL", "INCOMPLETE",
+                                         "SECURITY_FAIL", "INCOMPLETE_WITH_FINDINGS"}
+                           for value in outcomes.values())
+          with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print("## Verdict DevSecOps\n", file=summary)
+              print("| Contrôle | Résultat |\n|---|---|", file=summary)
+              for name, result in outcomes.items():
+                  print(f"| {name} | {result} |", file=summary)
+                  print(f"{name} · {result}")
+              print(f"\nConstats bloquants selon la politique : {'oui' if security else 'aucun constat établi'}.", file=summary)
+              print(f"Échec technique ou contrôle incomplet : {'oui' if technical or unexpected else 'non'}.", file=summary)
+          raise SystemExit(int(technical or security or unexpected))
+          PY
