@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+
+    <title>Vulnado</title>
+
+    <!-- Bootstrap core CSS -->
+    <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/4.0.0/css/bootstrap.min.css" integrity="sha384-Gn5384xqQ1aoWXA+058RXPxPg6fy4IWvTNh0E263XmFcJlSAwiGgFAW/dAiS6JXm" crossorigin="anonymous">
+
+    <!-- Custom styles for this template -->
+    <link href="css/main.css" rel="stylesheet">
+  </head>
+
+  <body class="text-center">
+    <nav class="navbar navbar-expand-md navbar-dark bg-dark fixed-top">
+      <a class="navbar-brand" href="#">Vulnado</a>
+    </nav>
+
+    <main role="main" class="container">
+      <div class="row">
+        <div class="col-sm-3"></div>
+        <div class="col-sm-6">
+          <form id="login-form" class="form-signin">
+            <h1 class="h3 mb-3 font-weight-normal">Please sign in</h1>
+            <label class="sr-only" for="inputUsername">Username</label>
+            <input type="text" autocomplete="username" id="inputUsername" class="form-control top" placeholder="Username" required>
+            <label class="sr-only" for="inputPassword">Password</label>
+            <input type="password" autocomplete="current-password" id="inputPassword" class="form-control bottom" placeholder="Password" required>
+            <button id="btn-login" class="btn btn-lg btn-primary btn-block">Sign in</button>
+            <p id="login-status" role="status"></p>
+            <p class="mt-5 mb-3 text-muted">&copy; 2019</p>
+          </form>
+        </div>
+        <div class="col-sm-3"></div>
+      </div>
+    </main>
+    <script src="js/login.js"></script>
+  </body>
+</html>
